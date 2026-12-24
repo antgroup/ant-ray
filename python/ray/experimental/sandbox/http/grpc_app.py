@@ -104,6 +104,8 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     args = dict(args or {})
     advertise_url = args.pop("advertise_url", None)
     settings = SandboxAPISettings(**args)
+    if settings.backend == "sandboxd":
+        raise ValueError("sandboxd requires the REST application builder")
     if settings.allow_unauthenticated:
         raise ValueError(
             "the gRPC facade always requires the API token; remove "

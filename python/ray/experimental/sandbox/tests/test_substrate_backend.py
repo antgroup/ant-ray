@@ -172,7 +172,7 @@ def test_handle_round_trip():
 def test_env_var_selects_substrate_without_an_image_manager(fake):
     rt = SandboxRuntime()
     assert isinstance(rt.backend, sb.SubstrateSandboxBackend)
-    assert isinstance(rt.image_manager, sb._NoopImageManager)
+    assert isinstance(rt.image_manager, sb.PassthroughImageManager)
     assert rt.image_manager.pull_image(IMAGE) == IMAGE
 
 

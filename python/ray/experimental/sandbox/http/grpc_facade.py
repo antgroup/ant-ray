@@ -1142,6 +1142,8 @@ class RaySandboxFacade(_ControlServicer, _RouterServicer):
         advertise_url: Optional[str] = None,
     ) -> None:
         settings = settings or SandboxAPISettings()
+        if settings.backend == "sandboxd":
+            raise ValueError("sandboxd requires the REST application builder")
         resolver = handle_resolver or RayActorHandleResolver(settings)
         token = os.environ.get(settings.token_env_var) or None
         self._state = _FacadeState(resolver, settings, advertise_url, token)

@@ -108,6 +108,9 @@ class HostSettings(TypedDict, total=False):
     max_exec_history: int
     max_exec_history_bytes: int
     max_file_bytes: int
+    backend: str
+    namespace: str
+    max_exec_timeout_seconds: float
 
 
 def _truncate_output(text: str, max_bytes: int) -> Tuple[str, bool]:
@@ -232,6 +235,7 @@ class SandboxHost:
     ) -> None:
         self._sandbox_id = sandbox_id
         self._spec = spec
+        self._settings = settings
         self._max_output_bytes = int(settings.get("max_output_bytes", 10 * 1024**2))
         self._max_exec_history = int(settings.get("max_exec_history", 256))
         self._max_file_bytes = int(settings.get("max_file_bytes", 256 * 1024**2))
@@ -271,6 +275,28 @@ class SandboxHost:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _make_runtime(self, managed):
+        from ray.experimental.sandbox.runtime import SandboxRuntime
+
+        if managed:
+            from ray.experimental.sandbox.backend.sandboxd import SandboxdSandboxBackend
+            from ray.experimental.sandbox.backend.sandboxd_lifecycle import Lease
+
+            lease = Lease(self._settings["namespace"], self._sandbox_id)
+            backend = SandboxdSandboxBackend(
+                lease=lease, host_ttl=self._spec["ttl_seconds"]
+            )
+            return SandboxRuntime(backend=backend)
+        if self._runtime_factory:
+            return self._runtime_factory()
+        from ray.experimental.sandbox.backend.registry import selects_sandboxd
+
+        if selects_sandboxd():
+            # A worker env var alone cannot arrange authenticated routing,
+            # placement or cleanup on the service's behalf.
+            raise SandboxError("Select backend=sandboxd in the service builder")
+        return SandboxRuntime()
+
     async def boot(self) -> None:
         """Pull the image and start the sandbox, recording progress.
 
@@ -294,12 +320,8 @@ class SandboxHost:
             self._ttl_task = asyncio.create_task(self._ttl_watchdog(ttl_seconds))
 
         try:
-            factory = self._runtime_factory
-            if factory is None:
-                from ray.experimental.sandbox.runtime import SandboxRuntime
-
-                factory = SandboxRuntime
-            self._runtime = factory()
+            managed = self._settings.get("backend") == "sandboxd"
+            self._runtime = self._make_runtime(managed)
             await asyncio.to_thread(
                 self._runtime.check_resources,
                 cpu=float(self._spec.get("cpu_limit") or 0),
@@ -310,7 +332,8 @@ class SandboxHost:
                 ),
             )
 
-            self._set_status("pulling")
+            if not managed:
+                self._set_status("pulling")
             await asyncio.to_thread(
                 self._runtime.pull_image,
                 self._spec["image"],
@@ -365,7 +388,7 @@ class SandboxHost:
                     network=self._spec.get("network", "none"),
                     dns=self._spec.get("dns"),
                     cidr_allowlist=self._spec.get("cidr_allowlist"),
-                    capabilities=capabilities,
+                    capabilities=None if managed else capabilities,
                     **create_kwargs,
                 )
             finally:
@@ -451,6 +474,12 @@ class SandboxHost:
 
     async def _delete_sandbox_instance(self) -> None:
         if self._runtime is None or self._instance_id is None:
+            return
+        if self._settings.get("backend") == "sandboxd":
+            # Keep the ID and propagate uncertainty. The Serve sweeper retries
+            # from the placement claim even if this actor dies here.
+            await asyncio.to_thread(self._runtime.delete, self._instance_id)
+            self._instance_id = None
             return
         instance_id, self._instance_id = self._instance_id, None
         try:
@@ -543,10 +572,15 @@ class SandboxHost:
             The sandbox's state.
         """
         if self._status == "running" and not self._terminating:
-            reason = await asyncio.to_thread(
-                self._runtime.get_termination_reason, self._instance_id
-            )
-            if reason is not None:
+            try:
+                reason = await asyncio.to_thread(
+                    self._runtime.get_termination_reason, self._instance_id
+                )
+            except Exception:
+                if self._settings.get("backend") == "sandboxd":
+                    return {"error_code": "sandbox_unavailable"}
+                raise
+            if reason is not None and not self._terminating:
                 self._error = reason
                 self._set_status("error")
         if wait_seconds > 0 and self._status in _BOOTING_STATUSES:
@@ -666,6 +700,8 @@ class SandboxHost:
         shell: Optional[str],
         user: Optional[str],
     ) -> None:
+        if timeout_seconds is None:
+            timeout_seconds = self._settings.get("max_exec_timeout_seconds")
         try:
             result = await self._runtime.exec_async(
                 self._instance_id,

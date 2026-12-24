@@ -13,7 +13,11 @@ from ray.experimental.sandbox.backend.checkpoint_utils import (
     load_checkpoint_manifest,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
-from ray.experimental.sandbox.backend.registry import checkpoint_handle_info
+from ray.experimental.sandbox.backend.registry import (
+    RAY_SANDBOX_BACKEND_ENV,
+    checkpoint_handle_info,
+    selects_sandboxd,
+)
 from ray.experimental.sandbox.config import (
     ALLOW_ALL_CIDRS,
     DEFAULT_PUBLIC_ALLOWLIST,
@@ -35,7 +39,10 @@ from ray.experimental.sandbox.image_manager import (
     ImageManager,
     get_default_oci_spec,
 )
-from ray.experimental.sandbox.placement import image_scheduling_strategy
+from ray.experimental.sandbox.placement import (
+    image_scheduling_strategy,
+    sandboxd_worker_resources,
+)
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.sandbox import Sandbox
 from ray.util.annotations import PublicAPI
@@ -101,7 +108,8 @@ def create(
         capabilities: Linux capabilities, written exactly (None keeps the
             runtime default; ``[]`` means none). Use
             ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
-        resources: Custom logical resource requirements.
+        resources: Custom logical resource requirements. When you select sandboxd,
+            the actor also reserves the ``sandboxd_runsc`` worker resource.
         disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
             past it fail with ENOSPC. Zero (default) means no cap; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
@@ -136,6 +144,14 @@ def create(
             actor_opts["memory"] = parsed_mem
     if num_gpus is not None and num_gpus >= 0:
         actor_opts["num_gpus"] = num_gpus
+    runtime_env = actor_opts.get("runtime_env") or {}
+    env_vars = runtime_env.get("env_vars", {})
+    if selects_sandboxd(env_vars.get(RAY_SANDBOX_BACKEND_ENV)):
+        resources = sandboxd_worker_resources(resources)
+        actor_opts["runtime_env"] = {
+            **runtime_env,
+            "env_vars": {**env_vars, RAY_SANDBOX_BACKEND_ENV: "sandboxd"},
+        }
     if resources:
         actor_opts["resources"] = resources
     # A caller's own placement wins, and Ray takes only one of the two.

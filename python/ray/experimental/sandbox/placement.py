@@ -26,6 +26,15 @@ _nodes_fetched_at = float("-inf")
 _nodes_cluster: Optional[str] = None
 
 
+def sandboxd_worker_resources(
+    resources: Optional[Dict[str, float]]
+) -> Dict[str, float]:
+    """Reserve a share of the capability advertised by sandboxd workers."""
+    required = dict(resources or {})
+    required["sandboxd_runsc"] = max(0.001, required.get("sandboxd_runsc", 0))
+    return required
+
+
 def _cluster() -> str:
     return ray.get_runtime_context().gcs_address
 

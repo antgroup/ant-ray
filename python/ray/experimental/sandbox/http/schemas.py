@@ -338,6 +338,10 @@ class ExecInfo(BaseModel):
 class SandboxAPISettings(BaseModel):
     """Server-side settings, passed as Serve application builder args."""
 
+    backend: Literal["runtime", "sandboxd"] = Field(
+        default="runtime",
+        description="HTTP execution backend. The default uses SandboxRuntime and its configured backend.",
+    )
     namespace: str = Field(
         default="ray_sandbox_api",
         description="Ray namespace holding the detached per-sandbox actors.",
@@ -434,6 +438,12 @@ class SandboxAPISettings(BaseModel):
     default_capabilities: List[str] = Field(
         default_factory=lambda: list(DOCKER_DEFAULT_CAPABILITIES)
     )
+
+    @model_validator(mode="after")
+    def _backend_namespace(self):
+        if self.backend == "sandboxd" and "namespace" not in self.model_fields_set:
+            self.namespace = "ray_sandboxd_api"
+        return self
 
     @field_validator("allowed_network_modes")
     @classmethod

@@ -47,6 +47,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, Tupl
 from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
+    PassthroughImageManager,
     SandboxStatus,
     refuse_unsafe_checkpoint_dir,
 )
@@ -942,18 +943,6 @@ def _used_up(checkpoint: str, how: str) -> SandboxError:
 # ---------------------------------------------------------------------------
 
 
-class _NoopImageManager:
-    """Substrate pulls images itself; nothing is cached on the Ray node."""
-
-    images_dir = ""
-
-    def pull_image(self, image: str, timeout_seconds: float = 120.0, **kwargs) -> str:
-        return image
-
-    def release_image(self, *args, **kwargs) -> None:
-        return None
-
-
 class SubstrateSandboxBackend(BaseSandboxBackend):
     """Sandbox backend on Agent Substrate; see the module docstring.
 
@@ -974,7 +963,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         *,
         settings: Optional[SubstrateSettings] = None,
     ):
-        super().__init__(image_manager=image_manager or _NoopImageManager())
+        super().__init__(image_manager=image_manager or PassthroughImageManager())
         self.settings = settings or SubstrateSettings.from_env()
         if not self.settings.client_factory:
             if importlib.util.find_spec("ate_env_rl") is None:

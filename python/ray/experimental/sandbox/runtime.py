@@ -73,14 +73,15 @@ class SandboxRuntime:
         return self._backend
 
     def pull_image(self, image: str, timeout_seconds: float = 120.0) -> str:
-        """Download and extract container image into local cache.
+        """Prepare an image using the selected backend's image manager.
 
         Args:
             image: Container image name or tar path.
             timeout_seconds: Request timeout.
 
         Returns:
-            Extracted image directory path.
+            Local image directory for gVisor, or the image reference for a
+            backend that prepares its own root filesystem.
         """
         return self._image_manager.pull_image(image, timeout_seconds=timeout_seconds)
 

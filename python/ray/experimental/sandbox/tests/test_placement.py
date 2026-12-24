@@ -201,6 +201,38 @@ def test_create_prefers_the_node_the_image_maps_to(monkeypatch):
     )
 
 
+def test_sandboxd_actor_requests_capable_worker(monkeypatch):
+    import ray.experimental.sandbox as sandbox
+
+    monkeypatch.setenv("RAY_SANDBOX_BACKEND", "sandboxd")
+    options = {}
+
+    class Capture:
+        def remote(self, **kwargs):
+            return kwargs
+
+    def capture(**kwargs):
+        options.update(kwargs)
+        return Capture()
+
+    monkeypatch.setattr(sandbox.Sandbox, "options", capture)
+    custom = {"other": 2}
+    sandbox.create(
+        "python:3",
+        cpu=1,
+        memory="96Mi",
+        resources=custom,
+        scheduling_strategy="DEFAULT",
+        runtime_env={"env_vars": {"X": "v"}},
+    )
+    assert custom == {"other": 2}
+    assert options["resources"] == {"other": 2, "sandboxd_runsc": 0.001}
+    assert options["runtime_env"]["env_vars"] == {
+        "X": "v",
+        "RAY_SANDBOX_BACKEND": "sandboxd",
+    }
+
+
 @pytest.fixture
 def two_sandbox_nodes():
     """A head that hosts no sandboxes and two nodes that host two each."""

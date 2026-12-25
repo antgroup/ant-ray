@@ -1,4 +1,6 @@
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -231,6 +233,49 @@ def test_sandboxd_actor_requests_capable_worker(monkeypatch):
         "X": "v",
         "RAY_SANDBOX_BACKEND": "sandboxd",
     }
+
+
+@pytest.mark.parametrize(
+    "driver, inherited, actor, uses_sandboxd",
+    [
+        ("gvisor", "sandboxd", None, True),
+        ("sandboxd", "gvisor", None, False),
+        ("sandboxd", "sandboxd", "gvisor", False),
+        ("gvisor", "gvisor", "sandboxd", True),
+    ],
+)
+def test_backend_placement_honors_runtime_env_precedence(
+    fake_nodes, monkeypatch, tmp_path, driver, inherited, actor, uses_sandboxd
+):
+    key = registry.RAY_SANDBOX_BACKEND_ENV
+    monkeypatch.setenv(key, driver)
+    context = SimpleNamespace(runtime_env={"env_vars": {key: inherited}})
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: context)
+    options = Mock()
+    monkeypatch.setattr(sandbox_module.Sandbox, "options", options)
+    actor_env = {"X": "v"}
+    if actor:
+        actor_env[key] = actor
+    runtime_env = {"env_vars": dict(actor_env)}
+    node_id = "aa" * 28
+    fake_nodes.append(_node(node_id, CPU=2, memory=2**30, sandboxd_runsc=1))
+
+    sandbox_module.create("python:3", cpu=1, memory="96Mi", runtime_env=runtime_env)
+    checkpoint = sandbox_module.CheckpointPath(
+        str(tmp_path / "on-worker"), node_id=node_id, cpu=1, memory="96Mi"
+    )
+    sandbox_module.restore(checkpoint, runtime_env=runtime_env)
+
+    created, restored = [call.kwargs for call in options.call_args_list]
+    for request in (created, restored):
+        expected = {"sandboxd_runsc": 0.001} if uses_sandboxd else {}
+        assert request.get("resources", {}) == expected
+        assert request["runtime_env"]["env_vars"]["X"] == "v"
+        assert request["scheduling_strategy"].node_id == node_id
+        assert request["num_cpus"] == 1 and request["memory"] == 96 * 1024**2
+    assert created["scheduling_strategy"].soft
+    assert not restored["scheduling_strategy"].soft
+    assert runtime_env == {"env_vars": actor_env}
 
 
 @pytest.fixture

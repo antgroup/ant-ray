@@ -91,6 +91,8 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     reads the variable from its own environment: Serve's proxies listen on
     every node's address, which other pods and processes on the cluster's
     network can reach. ``allow_unauthenticated`` is refused.
+    To use sandboxd, select ``backend=sandboxd`` in the REST builder
+    :func:`ray.experimental.sandbox.http.app.build_app`.
 
     Args:
         args: Builder arguments. ``advertise_url`` sets the command-router
@@ -100,6 +102,10 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
 
     Returns:
         The facade's ingress deployment, bound and ready to run.
+
+    Raises:
+        ValueError: If the token is missing, unauthenticated access is
+            enabled, or the requested backend is sandboxd.
     """
     args = dict(args or {})
     advertise_url = args.pop("advertise_url", None)

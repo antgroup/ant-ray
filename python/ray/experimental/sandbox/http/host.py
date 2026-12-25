@@ -129,6 +129,9 @@ def _truncate_output(text: str, max_bytes: int) -> Tuple[str, bool]:
 # reply to the HTTP layer is delivered before the actor disappears.
 _TERMINATE_EXIT_DELAY_SECONDS = 5.0
 
+# Maximum time a scheduled sandboxd host may wait for its first boot RPC.
+_BOOT_DISPATCH_TIMEOUT_SECONDS = 60.0
+
 
 # File writes buffered from a client's stdin go to the sandbox in slices.
 _WRITE_SLICE_BYTES = 4 * 1024 * 1024
@@ -211,7 +214,11 @@ class _ExecJob:
 
 @DeveloperAPI
 class SandboxHost:
-    """Hosts one gVisor sandbox for the HTTP API.
+    """Hosts one sandbox for the HTTP API.
+
+    The REST builder must select ``backend=sandboxd`` explicitly to supply
+    the namespace and lifecycle settings for a managed sandboxd guest.
+    Scheduled sandboxd actors self-terminate if the boot request never arrives.
 
     Instantiated by the HTTP layer via ``ray.remote(SandboxHost)`` as a named
     detached async actor; unit tests instantiate it directly with a fake
@@ -221,8 +228,7 @@ class SandboxHost:
     Args:
         sandbox_id: The API-level sandbox id; also the detached actor's name.
         spec: Sandbox creation spec (validated request data).
-        settings: Server limits (``max_output_bytes``, ``max_exec_history``,
-            ``max_exec_history_bytes``, ``max_file_bytes``).
+        settings: Server limits and optional sandboxd backend and namespace.
         runtime_factory: Test seam; defaults to ``SandboxRuntime``.
     """
 
@@ -270,10 +276,31 @@ class SandboxHost:
         # set_network_access runs nft in a worker thread; this keeps two
         # updates from interleaving their ruleset swaps.
         self._network_lock = asyncio.Lock()
+        if settings.get("backend") == "sandboxd":
+            # Ray constructs async actors on their event loop. In-process
+            # test resolvers can also construct a host in a plain thread.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                timeout = min(
+                    spec.get("ttl_seconds") or _BOOT_DISPATCH_TIMEOUT_SECONDS,
+                    _BOOT_DISPATCH_TIMEOUT_SECONDS,
+                )
+                loop.call_later(timeout, self._expire_unbooted)
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _expire_unbooted(self) -> None:
+        # A cancelled create or a lost GCS reply can strand the detached
+        # actor before boot() starts its TTL or records a placement claim.
+        if not self._boot_started and not self._terminating:
+            self._terminating = True
+            self._set_status("terminated")
+            self._self_destruct()
 
     def _make_runtime(self, managed):
         from ray.experimental.sandbox.runtime import SandboxRuntime

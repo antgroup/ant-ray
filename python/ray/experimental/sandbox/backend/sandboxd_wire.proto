@@ -14,6 +14,16 @@ message NetworkPolicy {
   DefaultPolicy traffic = 1;
   DefaultPolicy dns = 2;
 }
+message CheckpointInfo {
+  string checkpoint_dir = 1;
+}
+message CheckpointRequest {
+  string id = 1;
+  string checkpoint_dir = 2;
+  uint32 timeout_seconds = 3;
+  bool compress = 4;
+  bool leave_running = 5;
+}
 message StartRequest {
   string sandbox_id = 1;
   string runtime = 3;
@@ -24,6 +34,8 @@ message StartRequest {
   map<string, double> resources = 9;
   map<string, string> labels = 16;
   NetworkPolicy network_policy = 20;
+  CheckpointInfo checkpoint_info = 21;
+  string inject_entrypoint = 22;
 }
 message StartResponse {
   int32 code = 1;

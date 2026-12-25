@@ -1,5 +1,6 @@
 from typing import Dict, List, Optional, Union
 
+import ray
 from ray.actor import ActorHandle
 from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
@@ -47,6 +48,37 @@ from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.sandbox import Sandbox
 from ray.util.annotations import PublicAPI
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+
+def _actor_options(kwargs, cpu, memory, resources):
+    """Split out Ray options and reserve resources for the actor's backend."""
+    from ray._common.ray_option_utils import actor_options
+
+    options = {key: kwargs.pop(key) for key in list(kwargs) if key in actor_options}
+    if cpu is not None and cpu >= 0:
+        options["num_cpus"] = cpu
+    if memory is not None:
+        parsed_mem = parse_memory_bytes(memory)
+        if parsed_mem is not None and parsed_mem > 0:
+            options["memory"] = parsed_mem
+
+    # Ray merges env_vars per key. A driver doesn't see ray.init(runtime_env=...)
+    # in os.environ, but the actor it schedules inherits that environment.
+    runtime_env = options.get("runtime_env") or {}
+    env_vars = runtime_env.get("env_vars") or {}
+    backend = env_vars.get(RAY_SANDBOX_BACKEND_ENV)
+    if backend is None and ray.is_initialized():
+        inherited = ray.get_runtime_context().runtime_env
+        backend = inherited.get("env_vars", {}).get(RAY_SANDBOX_BACKEND_ENV)
+    if selects_sandboxd(backend):
+        resources = sandboxd_worker_resources(resources)
+        options["runtime_env"] = {
+            **runtime_env,
+            "env_vars": {**env_vars, RAY_SANDBOX_BACKEND_ENV: "sandboxd"},
+        }
+    if resources:
+        options["resources"] = resources
+    return options
 
 
 @PublicAPI(stability="alpha")
@@ -108,8 +140,10 @@ def create(
         capabilities: Linux capabilities, written exactly (None keeps the
             runtime default; ``[]`` means none). Use
             ``DOCKER_DEFAULT_CAPABILITIES`` for Docker parity.
-        resources: Custom logical resource requirements. When you select sandboxd,
-            the actor also reserves the ``sandboxd_runsc`` worker resource.
+        resources: Custom logical resource requirements. The actor also reserves
+            ``sandboxd_runsc`` when its backend is sandboxd. The actor's
+            ``runtime_env`` overrides the inherited runtime environment, which
+            takes precedence over the caller's ``RAY_SANDBOX_BACKEND``.
         disk: Size cap of the root filesystem overlay (e.g. "10Gi"); writes
             past it fail with ENOSPC. Zero (default) means no cap; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
@@ -127,33 +161,9 @@ def create(
     # Checked here so that readonly=True fails in the caller, not in the
     # actor's constructor.
     pop_removed_readonly(kwargs)
-    actor_opts = {}
-    # Separate Ray actor options from Sandbox container configuration
-    from ray._common.ray_option_utils import actor_options as _RAY_ACTOR_OPTIONS_SCHEMA
-
-    for key in list(kwargs.keys()):
-        if key in _RAY_ACTOR_OPTIONS_SCHEMA:
-            actor_opts[key] = kwargs.pop(key)
-
-    # Ray actors default to num_cpu=1 if not set
-    if cpu is not None and cpu >= 0:
-        actor_opts["num_cpus"] = cpu
-    if memory is not None:
-        parsed_mem = parse_memory_bytes(memory)
-        if parsed_mem is not None and parsed_mem > 0:
-            actor_opts["memory"] = parsed_mem
+    actor_opts = _actor_options(kwargs, cpu, memory, resources)
     if num_gpus is not None and num_gpus >= 0:
         actor_opts["num_gpus"] = num_gpus
-    runtime_env = actor_opts.get("runtime_env") or {}
-    env_vars = runtime_env.get("env_vars", {})
-    if selects_sandboxd(env_vars.get(RAY_SANDBOX_BACKEND_ENV)):
-        resources = sandboxd_worker_resources(resources)
-        actor_opts["runtime_env"] = {
-            **runtime_env,
-            "env_vars": {**env_vars, RAY_SANDBOX_BACKEND_ENV: "sandboxd"},
-        }
-    if resources:
-        actor_opts["resources"] = resources
     # A caller's own placement wins, and Ray takes only one of the two.
     if "scheduling_strategy" not in actor_opts and "placement_group" not in actor_opts:
         actor_opts["scheduling_strategy"] = image_scheduling_strategy(
@@ -161,7 +171,7 @@ def create(
             num_cpus=actor_opts.get("num_cpus"),
             num_gpus=actor_opts.get("num_gpus"),
             memory=actor_opts.get("memory"),
-            resources=resources,
+            resources=actor_opts.get("resources"),
         )
 
     return Sandbox.options(**actor_opts).remote(
@@ -244,6 +254,8 @@ def restore(
             this process can't read needs ``remote=True`` with ``cpu`` and
             ``memory``, or the CheckpointPath that ``checkpoint()`` returned.
         resources: Custom logical resource requirements for the Ray actor.
+            A sandboxd actor also reserves ``sandboxd_runsc``, following the
+            same backend selection rules as ``create``.
         **kwargs: Additional options. The removed ``readonly`` option is
             handled as in ``create``.
 
@@ -321,21 +333,7 @@ def restore(
     effective_cpu = cpu if cpu is not None else recorded_cpu
     effective_memory = memory if memory is not None else recorded_memory
 
-    actor_opts = {}
-    from ray._common.ray_option_utils import actor_options as _RAY_ACTOR_OPTIONS_SCHEMA
-
-    for key in list(kwargs.keys()):
-        if key in _RAY_ACTOR_OPTIONS_SCHEMA:
-            actor_opts[key] = kwargs.pop(key)
-
-    if effective_cpu is not None and effective_cpu >= 0:
-        actor_opts["num_cpus"] = effective_cpu
-    if effective_memory is not None:
-        parsed_mem = parse_memory_bytes(effective_memory)
-        if parsed_mem is not None and parsed_mem > 0:
-            actor_opts["memory"] = parsed_mem
-    if resources:
-        actor_opts["resources"] = resources
+    actor_opts = _actor_options(kwargs, effective_cpu, effective_memory, resources)
 
     if not is_remote and target_node_id and "scheduling_strategy" not in actor_opts:
         try:

@@ -336,11 +336,20 @@ class ExecInfo(BaseModel):
 
 @PublicAPI(stability="alpha")
 class SandboxAPISettings(BaseModel):
-    """Server-side settings, passed as Serve application builder args."""
+    """Server-side settings, passed as Serve application builder args.
+
+    Pass ``backend="sandboxd"`` to the REST builder to manage sandboxd
+    hosts. It requires an API token and defaults to the Ray namespace
+    ``ray_sandboxd_api``. The gRPC builder doesn't support sandboxd.
+    """
 
     backend: Literal["runtime", "sandboxd"] = Field(
         default="runtime",
-        description="HTTP execution backend. The default uses SandboxRuntime and its configured backend.",
+        description=(
+            "The default uses the worker's configured SandboxRuntime backend. "
+            "Select sandboxd explicitly in the REST builder to enable worker "
+            "placement and managed cleanup. The gRPC facade rejects sandboxd."
+        ),
     )
     namespace: str = Field(
         default="ray_sandbox_api",

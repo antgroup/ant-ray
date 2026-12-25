@@ -1,14 +1,19 @@
 """Node-local sandboxd lifecycle adapter. Only a trusted Ray Worker may use it."""
 
 import asyncio
+import hashlib
 import json
+import logging
+import math
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
@@ -22,24 +27,49 @@ from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     PassthroughImageManager,
     SandboxStatus,
+    refuse_unsafe_checkpoint_dir,
 )
-from ray.experimental.sandbox.backend.sandboxd_guest import PYTHON, Guest
+from ray.experimental.sandbox.backend.checkpoint_utils import (
+    CheckpointPath,
+    StagedCheckpoint,
+    build_restored_config,
+    create_manifest,
+    get_current_node_id,
+    load_checkpoint_manifest,
+)
+from ray.experimental.sandbox.backend.sandboxd_guest import (
+    PYTHON,
+    Guest,
+    run_guest,
+    submit_guest_cleanup,
+    wait_for_cleanup_retry,
+)
+from ray.experimental.sandbox.backend.sandboxd_image import (
+    IMAGE_PROCESS_PATH,
+    image_workdir,
+)
 from ray.experimental.sandbox.config import SandboxConfig, parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxNotFoundError,
+    SandboxTimeoutError,
 )
 
 if TYPE_CHECKING:
     from ray.experimental.sandbox.backend.sandboxd_lifecycle import Lease
 
 OWNER = "ray-sandbox-owner"
+logger = logging.getLogger(__name__)
 
 
-def instance_id(sandbox_id):
+def instance_id(sandbox_id, namespace=None):
     if not re.fullmatch(r"sb-[0-9a-f]{22}", sandbox_id):
         raise ValueError("Invalid Ray sandbox ID")
+    if namespace is not None:
+        # Ray names are namespace-scoped, but the daemon has one ID space.
+        digest = hashlib.sha256(f"{namespace}\0{sandbox_id}".encode()).hexdigest()
+        return "sbox-sb-" + digest[:32]
     return "sbox-" + sandbox_id
 
 
@@ -53,13 +83,64 @@ def _memory_mib(memory):
     return mib
 
 
+@contextmanager
+def _checkpoint_lock(path, *, create=False, shared=False):
+    import fcntl
+
+    # A sibling lock survives replacing the whole bundle. In particular a
+    # restore must read the manifest and open the same generation of state.
+    if "://" in str(path) or not path or os.path.islink(path):
+        raise SandboxError(f"Invalid sandboxd checkpoint directory: {path!r}")
+    path = Path(refuse_unsafe_checkpoint_dir(str(path)))
+    if create:
+        path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    elif not path.is_dir():
+        raise SandboxError(f"Missing sandboxd checkpoint directory: {path}")
+    # Parallel restores can read the same immutable snapshot. Never truncate
+    # an existing sibling or follow a symlink when opening the lock.
+    lock_path = path.with_name(f".{path.name}.sandboxd.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SandboxError(f"Invalid checkpoint lock: {lock_path}")
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            raise SandboxError(f"Checkpoint is in use: {path}") from err
+        if (
+            path.is_symlink()
+            or (path / "manifest.json").is_symlink()
+            or (path / "state").is_symlink()
+        ):
+            raise SandboxError(f"Invalid sandboxd checkpoint symlink: {path}")
+        if create and (
+            not path.exists() or (path.is_dir() and not any(path.iterdir()))
+        ):
+            yield str(path), None, None
+            return
+        manifest, state_dir = load_checkpoint_manifest(str(path))
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("backend") != "sandboxd"
+            or manifest.get("version") != "1.0"
+            or not manifest.get("sandbox_id")
+            or not isinstance(manifest.get("config"), dict)
+        ):
+            raise SandboxError(f"Invalid sandboxd checkpoint: {path}")
+        yield str(path), manifest, state_dir
+    finally:
+        os.close(fd)
+
+
 def start_request(instance, owner, config):
     request = wire.StartRequest(
         sandbox_id=instance,
         runtime="runsc",
         rootfs=wire.Rootfs(type=1, image_url=config.image),
         command=[PYTHON, "-I", "-S", "-c", "import signal; signal.pause()"],
-        cwd=config.workdir or "/",
+        cwd=config.workdir or "",
+        inject_entrypoint="" if config.workdir else IMAGE_PROCESS_PATH,
         envs=config.env,
         resources={
             "CPU": float(Decimal(str(config.cpu)) * 1000),
@@ -204,6 +285,8 @@ class _Instance:
     owner: str
     outcome: Union[_LocalStartOutcome, "Lease"]
     ready: bool = False
+    uses_image_workdir: bool = False
+    delete_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class SandboxdSandboxBackend(BaseSandboxBackend):
@@ -231,6 +314,11 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
         _memory_mib(memory)
 
     def create_sandbox(self, config: SandboxConfig) -> str:
+        return self._provision(config)
+
+    def _provision(
+        self, config: SandboxConfig, checkpoint_dir=None, *, uses_image_workdir=False
+    ) -> str:
         self.check_resources(config.cpu, config.memory)
         if config.network != "none":
             raise SandboxCreationError("sandboxd requires network=none")
@@ -249,7 +337,7 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
             raise SandboxCreationError(
                 "sandboxd does not support GPUs, mounts, disk limits, OOM adjustment or OCI/cgroup overrides"
             )
-        if config.timeout_seconds <= 0:
+        if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0:
             raise SandboxCreationError("sandboxd requires a positive start timeout")
 
         client = self.client
@@ -259,18 +347,27 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
         else:
             import ray
 
-            instance = instance_id(self._lease.id)
+            instance = instance_id(self._lease.id, self._lease.ray_namespace)
             ctx = ray.get_runtime_context()
             owner = ctx.get_actor_id()
             if not owner:
                 raise SandboxCreationError(
                     "Managed sandboxd creation requires a host actor"
                 )
-        request = start_request(instance, owner, config)
+        # A restore must recreate the original OCI init cwd and metadata
+        # mount, while retaining the recorded command cwd for validation.
+        request = start_request(
+            instance,
+            owner,
+            replace(config, workdir=None) if uses_image_workdir else config,
+        )
+        if checkpoint_dir is not None:
+            request.checkpoint_info.checkpoint_dir = checkpoint_dir
         box = _Instance(
             Guest(instance, client.root, config),
             owner,
             self._lease or _LocalStartOutcome(),
+            uses_image_workdir=bool(request.inject_entrypoint),
         )
         if self._lease is not None:
             # Only the winner may dispatch or roll back this ID.
@@ -282,6 +379,8 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
             try:
                 self.delete_sandbox(instance)
             except Exception as cleanup_error:
+                if self._lease is None:
+                    submit_guest_cleanup(self._retry_cleanup(instance))
                 # Retain the ID for a later delete on this same runtime.
                 failure = SandboxCreationError(
                     f"Start failed for {instance}: {error}. Cleanup pending: {cleanup_error}"
@@ -290,6 +389,20 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
                 raise failure from error
             raise
         return instance
+
+    async def _retry_cleanup(self, instance):
+        # A lost Start reply can race the first List. A direct runtime has no
+        # Serve sweeper, so retry locally while keeping explicit delete usable.
+        for delay in (1, 2, 4, 8, 16, 30):
+            await wait_for_cleanup_retry(delay)
+            if instance not in self._instances:
+                return
+            try:
+                await asyncio.to_thread(self.delete_sandbox, instance)
+                return
+            except Exception:
+                logger.debug("Retrying sandboxd cleanup of %s", instance, exc_info=True)
+        logger.warning("Unconfirmed sandboxd cleanup for %s", instance)
 
     def _start(self, box, request, config):
         instance = request.sandbox_id
@@ -302,15 +415,27 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
                 "Start", request, wire.StartResponse, config.timeout_seconds
             )
         except grpc.RpcError as exc:
-            if exc.code() in (
+            code = exc.code()
+            # The pinned daemon marks application-reported timeouts. A
+            # transport deadline alone leaves Start's outcome unknown.
+            reported_failure = code == grpc.StatusCode.DEADLINE_EXCEEDED and (
+                "sandboxd-start-failure",
+                "true",
+            ) in (exc.trailing_metadata() or ())
+            if reported_failure or code in (
                 grpc.StatusCode.INVALID_ARGUMENT,
                 grpc.StatusCode.FAILED_PRECONDITION,
+                grpc.StatusCode.UNAUTHENTICATED,
+                grpc.StatusCode.PERMISSION_DENIED,
+                grpc.StatusCode.NOT_FOUND,
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                grpc.StatusCode.UNIMPLEMENTED,
             ):
                 box.outcome.mark_known()
-                raise SandboxError(exc.details()) from exc
+                raise SandboxCreationError(exc.details()) from exc
             # An ambiguous Start may already have committed on the node.
             # Inspect by ID below. Never retry Start.
-            if exc.code() not in (
+            if code not in (
                 grpc.StatusCode.DEADLINE_EXCEEDED,
                 grpc.StatusCode.UNAVAILABLE,
                 grpc.StatusCode.UNKNOWN,
@@ -318,7 +443,12 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
             ):
                 raise
         else:
-            if result.code or result.id != instance:
+            if result.code and result.id in ("", instance):
+                box.outcome.mark_known()
+                raise SandboxCreationError(
+                    f"sandboxd rejected Start ({result.code}): {result.message}"
+                )
+            if result.id != instance:
                 raise SandboxError("Unexpected sandboxd Start response")
             box.outcome.mark_known()
 
@@ -341,11 +471,26 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
         if status.state != 0:
             raise SandboxError("sandboxd instance exited during start")
         self.client.verify_limits(instance, config)
+        if box.uses_image_workdir:
+            # The daemon defaults its init process to /. Resolve the command
+            # cwd from the metadata of the exact image it mounted.
+            cwd = image_workdir(self.client.root, instance)
+            if config.workdir and cwd != config.workdir:
+                raise SandboxCreationError("Image WORKDIR differs from the checkpoint")
+            box.guest.config = replace(config, workdir=cwd)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise SandboxError("sandboxd start deadline expired")
-        probe = asyncio.run(
-            box.guest.call("print('ready')", timeout=remaining, limit=16)
+        probe = run_guest(
+            box.guest.call(
+                "import os, sys\n"
+                "os.makedirs(sys.argv[1], exist_ok=True)\n"
+                "os.chdir(sys.argv[1])\n"
+                "print('ready')",
+                args=[box.guest.config.workdir],
+                timeout=remaining,
+                limit=16,
+            )
         )
         if self._lease and self._lease.stopped():
             raise SandboxError("Sandbox creation cancelled")
@@ -353,11 +498,14 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
             raise SandboxError("Guest readiness probe failed")
         box.ready = True
 
-    def _guest(self, sandbox_id):
+    def _ready_instance(self, sandbox_id):
         box = self._instances.get(sandbox_id)
         if box is None or not box.ready:
             raise SandboxNotFoundError(f"No ready sandboxd guest {sandbox_id}")
-        return box.guest
+        return box
+
+    def _guest(self, sandbox_id):
+        return self._ready_instance(sandbox_id).guest
 
     def get_config(self, sandbox_id):
         return self._guest(sandbox_id).config
@@ -395,7 +543,7 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
         combine_output=False,
         max_output_bytes=None,
     ):
-        return asyncio.run(
+        return run_guest(
             self._guest(sandbox_id).exec_command(
                 command,
                 timeout,
@@ -418,25 +566,154 @@ class SandboxdSandboxBackend(BaseSandboxBackend):
         box = self._instances.get(sandbox_id)
         if box is None:
             return
-        try:
-            if not reclaim(self.client, box.outcome, sandbox_id, box.owner):
+        with box.delete_lock:
+            if self._instances.get(sandbox_id) is not box:
+                return
+            try:
+                if not reclaim(self.client, box.outcome, sandbox_id, box.owner):
+                    raise SandboxError(
+                        "Start outcome unknown; original-node cleanup pending"
+                    )
+            except Exception:
+                if self._lease:
+                    self._lease.stop()
+                raise
+            self._instances.pop(sandbox_id, None)
+
+    def checkpoint_sandbox(
+        self,
+        sandbox_id,
+        checkpoint_path=None,
+        leave_running=True,
+        timeout_seconds=30.0,
+        remote=False,
+        compression="none",
+    ):
+        """Save the daemon's runsc artifacts and a Ray manifest together."""
+        if remote and (not checkpoint_path or not os.path.isabs(checkpoint_path)):
+            raise SandboxError("remote=True requires an absolute checkpoint_path")
+        if compression not in ("none", "flate-best-speed"):
+            raise ValueError(f"Unsupported checkpoint compression: {compression!r}")
+        if not 0 < timeout_seconds <= 2**32 - 1:
+            raise ValueError("Checkpoint timeout must be positive and fit a uint32")
+        if checkpoint_path is None:
+            checkpoint_path = f"/tmp/ray/sandbox/checkpoints/{sandbox_id}-{uuid4().hex}"
+        box = self._ready_instance(sandbox_id)
+        config = box.guest.config
+        manifest = create_manifest(
+            sandbox_id,
+            config,
+            config.workdir,
+            leave_running,
+            remote,
+            compression=compression,
+        )
+        manifest["backend"] = self.checkpoint_format
+        manifest["uses_image_workdir"] = box.uses_image_workdir
+        with (
+            box.delete_lock,
+            _checkpoint_lock(checkpoint_path, create=True) as (path, _, _),
+        ):
+            if (
+                self._instances.get(sandbox_id) is not box
+                or self.get_status(sandbox_id) != SandboxStatus.RUNNING
+            ):
                 raise SandboxError(
-                    "Start outcome unknown; original-node cleanup pending"
+                    "Cannot checkpoint a guest that is no longer running"
                 )
-        except Exception:
-            if self._lease:
-                self._lease.stop()
-            raise
-        self._instances.pop(sandbox_id, None)
+            with StagedCheckpoint(path) as stage:
+                # Prepare metadata before asking the daemon to stop the source.
+                stage.write_manifest(manifest)
+                os.chmod(os.path.join(stage.staging_path, "manifest.json"), 0o600)
+                request = wire.CheckpointRequest(
+                    id=sandbox_id,
+                    checkpoint_dir=stage.state_dir,
+                    timeout_seconds=math.ceil(timeout_seconds),
+                    compress=compression != "none",
+                    leave_running=leave_running,
+                )
+                try:
+                    self.client.rpc("Checkpoint", request, wire.Empty, timeout_seconds)
+                except grpc.RpcError as err:
+                    # A lost reply can leave a checkpoint still being written.
+                    if err.code() in (
+                        grpc.StatusCode.DEADLINE_EXCEEDED,
+                        grpc.StatusCode.CANCELLED,
+                        grpc.StatusCode.UNAVAILABLE,
+                        grpc.StatusCode.UNKNOWN,
+                    ):
+                        stage.keep_staging = True
+                    error = (
+                        SandboxTimeoutError
+                        if err.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+                        else SandboxError
+                    )
+                    raise error(
+                        f"sandboxd checkpoint of {sandbox_id} failed at "
+                        f"{stage.staging_path}: {err.details()}"
+                    ) from err
+                image = Path(stage.state_dir) / "checkpoint.img"
+                if image.is_symlink() or not image.is_file():
+                    raise SandboxError("sandboxd did not write a runsc checkpoint.img")
+        checkpoint = CheckpointPath(
+            path,
+            node_id=manifest["node_id"],
+            remote=remote,
+            cpu=config.cpu,
+            memory=config.memory,
+        )
+        if not leave_running:
+            # Checkpoint stops the source. Delete releases its daemon record
+            # and cgroup only once the completed checkpoint is published.
+            try:
+                self.delete_sandbox(sandbox_id)
+            except Exception as exc:
+                if self._lease is None:
+                    submit_guest_cleanup(self._retry_cleanup(sandbox_id))
+                error = SandboxError(
+                    f"Saved checkpoint at {path}, but source cleanup is pending for {sandbox_id}"
+                )
+                error.checkpoint_path = checkpoint
+                raise error from exc
+        return {"checkpoint_path": checkpoint}
 
-    def checkpoint_sandbox(self, sandbox_id, **kwargs):
-        raise NotImplementedError("sandboxd does not support checkpoint")
-
-    def restore_sandbox(self, checkpoint_path, **kwargs):
-        raise NotImplementedError("sandboxd does not support restore")
+    def restore_sandbox(
+        self,
+        checkpoint_path,
+        cpu=None,
+        memory=None,
+        timeout_seconds=30.0,
+        remote=None,
+        **kwargs,
+    ):
+        """Restore through Start so admission and readiness match fresh guests."""
+        with _checkpoint_lock(checkpoint_path, shared=True) as (_, manifest, state_dir):
+            shared = manifest.get("remote", False) if remote is None else remote
+            if not shared and manifest.get("node_id") != get_current_node_id():
+                raise SandboxError(
+                    "This node-local checkpoint belongs to a different node"
+                )
+            image = Path(state_dir) / "checkpoint.img"
+            if image.is_symlink() or not image.is_file():
+                raise SandboxError(
+                    f"Missing or invalid runsc checkpoint image: {image}"
+                )
+            config = build_restored_config(
+                manifest,
+                cpu=cpu,
+                memory=memory,
+                timeout_seconds=timeout_seconds,
+                **kwargs,
+            )
+            return self._provision(
+                config,
+                checkpoint_dir=state_dir,
+                uses_image_workdir=manifest.get("uses_image_workdir", False),
+            )
 
     def delete_checkpoint(self, checkpoint_path):
-        raise NotImplementedError("sandboxd does not support checkpoints")
+        with _checkpoint_lock(checkpoint_path) as (path, _, _):
+            super().delete_checkpoint(path)
 
     def pause_sandbox(self, sandbox_id, timeout_seconds=None):
         raise NotImplementedError("sandboxd does not support pause")

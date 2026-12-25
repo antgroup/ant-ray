@@ -1,17 +1,51 @@
 """Stdio transport over sandboxd's runsc state root (as in sbox exec)."""
 
 import asyncio
+import atexit
 import base64
 import json
 import os
 import time
 
+from ray.experimental.sandbox.backend.async_utils import BackgroundEventLoop
 from ray.experimental.sandbox.backend.base import ExecResult
 from ray.experimental.sandbox.exceptions import (
     SandboxError,
     SandboxFileTooLargeError,
     SandboxTimeoutError,
 )
+
+_guest_loop = BackgroundEventLoop("sandboxd")
+
+
+def _after_fork_in_child():
+    # The thread serving the parent's loop doesn't exist in the child.
+    global _guest_loop
+    _guest_loop = BackgroundEventLoop("sandboxd")
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
+@atexit.register
+def _shutdown():
+    _guest_loop.shutdown()
+
+
+def run_guest(coro):
+    """Guest.call enforces deadlines while draining the runsc pipes."""
+    return _guest_loop.run(coro)
+
+
+def submit_guest_cleanup(coro):
+    """Keep a compensating delete alive until it finishes or the process exits."""
+    return _guest_loop.submit(coro, background=True)
+
+
+async def wait_for_cleanup_retry(seconds):
+    await _guest_loop.wait_for_retry(seconds)
+
 
 # This interpreter and all code passed to it run INSIDE the target OCI rootfs.
 PYTHON = "/usr/local/bin/python3"
@@ -180,7 +214,7 @@ class Guest:
         if not path.startswith("/"):
             raise SandboxError("Guest file path must be absolute")
         script = "import sys, shutil\nwith open(sys.argv[1], sys.argv[2]) as f: shutil.copyfileobj(sys.stdin.buffer, f)"
-        asyncio.run(
+        run_guest(
             self.call(
                 script,
                 [path, "ab" if append else "wb"],
@@ -195,7 +229,7 @@ class Guest:
             raise SandboxError("Guest file path must be absolute")
         if max_bytes is not None and max_bytes < 0:
             raise ValueError("max_bytes must be non-negative")
-        data = asyncio.run(
+        data = run_guest(
             self.call(
                 _READ_FILE,
                 [path, str(-1 if max_bytes is None else max_bytes)],

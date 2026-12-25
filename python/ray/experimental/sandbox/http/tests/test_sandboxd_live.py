@@ -1,6 +1,7 @@
 """Opt-in acceptance against an already deployed sandboxd Serve application."""
 
 import os
+import sys
 import time
 from uuid import uuid4
 
@@ -59,6 +60,20 @@ def test_http_round_trip_and_host_death():
             )
             assert (result.stdout, result.exit_code) == ("hello", 7)
             assert runtime.read_file(sid, "/tmp/direct-check") == b"hello"
+            checkpoint = runtime.checkpoint(
+                sid, leave_running=False, timeout_seconds=120
+            )
+            try:
+                restored = runtime.restore(checkpoint, timeout_seconds=120)
+                try:
+                    assert restored != sid
+                    assert runtime.read_file(restored, "/tmp/direct-check") == b"hello"
+                    result = runtime.exec(restored, ["cat", "/tmp/direct-check"])
+                    assert (result.stdout, result.exit_code) == ("hello", 0)
+                finally:
+                    runtime.delete(restored)
+            finally:
+                runtime.delete_checkpoint(checkpoint)
         finally:
             runtime.delete(sid)
         client = NodeClient()
@@ -66,19 +81,20 @@ def test_http_round_trip_and_host_death():
             # lookup checks ownership on presence. Any returned row (including
             # a foreign one) must fail this post-delete assertion.
             assert client.lookup(sid, "") is None
+            assert client.lookup(restored, "") is None
         finally:
             client.channel.close()
 
     ray.get(
         direct_runtime_round_trip.options(scheduling_strategy=pinned).remote(image),
-        timeout=180,
+        timeout=420,
     )
 
     @ray.remote(num_cpus=0)
     def in_inventory(sandbox_id, owner):
         client = NodeClient()
         try:
-            return client.lookup(instance_id(sandbox_id), owner) is not None
+            return client.lookup(instance_id(sandbox_id, ns), owner) is not None
         finally:
             client.channel.close()
 
@@ -181,8 +197,10 @@ def test_http_round_trip_and_host_death():
             )
         finally:
             eventually(
-                lambda: client.delete(url).raise_for_status().json()["status"]
-                == "terminated"
+                lambda: (
+                    client.delete(url).raise_for_status().json()["status"]
+                    == "terminated"
+                )
             )
     eventually(lambda: not present(sandbox_id, binding["owner"]))
     eventually(lambda: available() == baseline)
@@ -264,3 +282,7 @@ def test_http_round_trip_and_host_death():
             url = base + "/" + sandbox_id
             eventually(lambda: client.delete(url).json().get("status") == "terminated")
             kv._internal_kv_del(signal_key, namespace=ns)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-v", __file__]))

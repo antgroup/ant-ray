@@ -44,6 +44,7 @@ import weakref
 from types import SimpleNamespace
 from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, Tuple, Union
 
+from ray.experimental.sandbox.backend.async_utils import BackgroundEventLoop
 from ray.experimental.sandbox.backend.base import (
     BaseSandboxBackend,
     ExecResult,
@@ -123,8 +124,6 @@ _FORK_BACKOFF_MAX_S = 2.0
 _FORK_MIN_ATTEMPT_S = 1.0
 # First pause between the deletes of copies that a failed fork may still make.
 _EVENTUAL_DELETE_FIRST_S = 1.0
-# Pause between those deletes while shutdown() waits for them.
-_DRAIN_PAUSE_S = 0.2
 
 # Options the backend can't honor; None (or {}) means "not set".
 _UNSUPPORTED = (
@@ -294,23 +293,15 @@ class _BoundedDict:
 
 def _init_process_state() -> None:
     """Set (or, in a forked child, reset) every piece of per-process state."""
-    global _lock, _loop, _loop_thread, _clients, _client_locks, _warned
+    global _lock, _runner, _tls, _clients, _client_locks, _warned
     global _meta, _retired, _used_handles, _handle_locks, _path_locks
-    global _server_features, _forked_with_clients, _background, _drain_events
-    global _epoch
+    global _server_features, _forked_with_clients
     _lock = threading.Lock()
-    _loop = None
-    _loop_thread = None
+    _runner = BackgroundEventLoop("Substrate")
+    _tls = threading.local()
     _clients = {}
     _client_locks = {}
     _warned = set()
-    # Bumped by shutdown(): a client looked up before it is not used after.
-    _epoch = 0
-    # Background deletes in flight, which shutdown() lets finish.
-    _background = set()
-    # The event of each loop that tells background deletes to make their last
-    # attempt now (shutdown() sets it).
-    _drain_events = weakref.WeakKeyDictionary()
     # Set in a child of os.fork() whose parent had clients (see below).
     _forked_with_clients = False
     # Config of the sandboxes this process knows, for execs and checkpoints.
@@ -347,9 +338,7 @@ def _after_fork_in_child() -> None:
     # refuses to make calls (see _shared_client); a child of a process that
     # had no client yet starts over with its own.
     had_clients = bool(_clients)
-    _abandoned_after_fork.append(
-        (_clients, _loop, _loop_thread, _server_features, _background, _drain_events)
-    )
+    _abandoned_after_fork.append((_clients, _runner, _server_features))
     _init_process_state()
     global _forked_with_clients
     _forked_with_clients = had_clients
@@ -368,59 +357,10 @@ def _warn_once(key: str, msg: str, *args: Any) -> None:
     logger.warning(msg, *args)
 
 
-# The epoch of the shared client this thread looked up last (None: a client
-# of its own), so that a call doesn't take a client of a loop that shutdown()
-# stopped meanwhile onto a new loop.
-_tls = threading.local()
-
-
-def _get_loop_locked() -> asyncio.AbstractEventLoop:
-    """Return this process's background event loop, starting it once.
-
-    The caller holds ``_lock``.
-    """
-    global _loop, _loop_thread
-    if _loop is None:
-        loop = asyncio.new_event_loop()
-        _drain_events[loop] = asyncio.Event()
-        thread = threading.Thread(
-            target=loop.run_forever, name="ray-substrate-backend", daemon=True
-        )
-        thread.start()
-        _loop, _loop_thread = loop, thread
-    return _loop
-
-
-def _submit(coro: Coroutine, background: bool = False) -> concurrent.futures.Future:
-    """Schedule ``coro`` on the loop; ``background`` ones shutdown() waits for."""
-    # Under _lock, so that shutdown() (which swaps the loop under it first)
-    # cancels whatever was scheduled on the loop it stops.
-    with _lock:
-        epoch = getattr(_tls, "epoch", None)
-        if epoch is not None and epoch != _epoch:
-            coro.close()
-            raise _shut_down()
-        fut = asyncio.run_coroutine_threadsafe(coro, _get_loop_locked())
-        if background:
-            _background.add(fut)
-    if background:
-        fut.add_done_callback(_background.discard)
-    return fut
-
-
-async def _pause(seconds: float) -> None:
-    """Sleep between delete attempts: ``seconds``, or briefly once shutdown()
-    wants background deletes done (it waits for them, within its timeout)."""
-    event = _drain_events.get(asyncio.get_running_loop())
-    if event is None:
-        await asyncio.sleep(seconds)
-    elif event.is_set():
-        await asyncio.sleep(min(seconds, _DRAIN_PAUSE_S))
-    else:
-        try:
-            await asyncio.wait_for(event.wait(), seconds)
-        except asyncio.TimeoutError:
-            pass
+def _client_runner() -> BackgroundEventLoop:
+    # Bind each call to the loop that owns its grpc.aio client, even if
+    # shutdown() installed a fresh loop since the last client lookup.
+    return getattr(_tls, "runner", _runner)
 
 
 async def _make_client(settings: SubstrateSettings) -> Any:
@@ -449,10 +389,10 @@ def _shared_client(settings: SubstrateSettings) -> Any:
                 "only after forking, or start workers with spawn"
             )
         client = _clients.get(key)
-        _tls.epoch = _epoch
+        _tls.runner = _runner
         if client is not None:
             return client
-        if threading.current_thread() is _loop_thread:
+        if threading.current_thread() is _runner.thread:
             # Building it would wait on this very thread.
             raise SandboxError(
                 "Substrate client looked up on the backend's event loop "
@@ -463,30 +403,20 @@ def _shared_client(settings: SubstrateSettings) -> Any:
     with key_lock:
         with _lock:
             client = _clients.get(key)
-            epoch = _tls.epoch = _epoch
+            runner = _tls.runner = _runner
         if client is None:
-            fut = _submit(_make_client(settings))
             try:
-                client = fut.result(settings.rpc_timeout)
-            except concurrent.futures.TimeoutError as err:
-                fut.cancel()
+                client = runner.run(_make_client(settings), settings.rpc_timeout)
+            except SandboxTimeoutError as err:
                 raise SandboxTimeoutError(
                     f"Timed out after {settings.rpc_timeout}s creating the "
                     "Substrate client"
                 ) from err
-            except concurrent.futures.CancelledError as err:
-                raise _shut_down() from err
             with _lock:
-                if epoch != _epoch:  # its loop was stopped meanwhile
-                    raise _shut_down()
+                if runner is not _runner:
+                    raise SandboxError("The Substrate sandbox backend was shut down")
                 _clients[key] = client
     return client
-
-
-def _shut_down() -> SandboxError:
-    return SandboxError(
-        "The Substrate sandbox backend was shut down during the call; retry it"
-    )
 
 
 def shutdown(timeout: float = 5.0) -> None:
@@ -497,24 +427,14 @@ def shutdown(timeout: float = 5.0) -> None:
     attempt, within ``timeout``. Calls still running on the loop then fail
     with ``SandboxError``.
     """
-    global _loop, _loop_thread, _epoch
+    global _runner
     with _lock:
-        loop, thread, clients = _loop, _loop_thread, list(_clients.values())
-        pending = list(_background)
-        _background.clear()
+        runner = _runner
+        _runner = BackgroundEventLoop("Substrate")
+        clients = list(_clients.values())
         _clients.clear()
-        _loop, _loop_thread = None, None
-        _epoch += 1
-    if loop is None:
-        return
-    deadline = time.monotonic() + timeout
-    if pending:
-        event = _drain_events.get(loop)
-        if event is not None:
-            loop.call_soon_threadsafe(event.set)
-        concurrent.futures.wait(pending, timeout=timeout)
 
-    async def _close():
+    async def close_clients():
         for client in clients:
             close = getattr(client, "close", None)
             if close is not None:
@@ -522,23 +442,8 @@ def shutdown(timeout: float = 5.0) -> None:
                     await close()
                 except Exception:
                     pass
-        # Calls that other threads still wait for: fail them, rather than
-        # leave them waiting on a stopped loop.
-        for task in asyncio.all_tasks():
-            if task is not asyncio.current_task():
-                task.cancel()
 
-    try:
-        asyncio.run_coroutine_threadsafe(_close(), loop).result(
-            max(deadline - time.monotonic(), 0.1)
-        )
-    except Exception:
-        pass
-    loop.call_soon_threadsafe(loop.stop)
-    if thread is not None:
-        thread.join(max(deadline - time.monotonic(), 0.1))
-        if not thread.is_alive():
-            loop.close()  # its selector and self-pipe descriptors
+    runner.shutdown(timeout, close=close_clients)
 
 
 atexit.register(shutdown)
@@ -933,8 +838,7 @@ def _used_up(checkpoint: str, how: str) -> SandboxError:
     if how == "deleted":
         return SandboxError(f"Substrate checkpoint {checkpoint!r} was deleted")
     return SandboxError(
-        f"Substrate checkpoint {checkpoint!r} was already resumed in place "
-        "(single use)"
+        f"Substrate checkpoint {checkpoint!r} was already resumed in place (single use)"
     )
 
 
@@ -1057,17 +961,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         ``timeout`` None means ``RAY_SUBSTRATE_RPC_TIMEOUT_S``; with
         ``bounded=False`` it means no deadline.
         """
-        fut = _submit(coro)
         if timeout is None and bounded:
             timeout = self.settings.rpc_timeout
-        try:
-            return fut.result(timeout)
-        except concurrent.futures.TimeoutError as err:
-            # Not the builtin TimeoutError before Python 3.11.
-            fut.cancel()
-            raise SandboxTimeoutError(f"Timed out after {timeout}s") from err
-        except concurrent.futures.CancelledError as err:
-            raise _shut_down() from err
+        return _client_runner().run(coro, timeout)
 
     def _atespace(self, sandbox_id: str) -> str:
         """The atespace of a sandbox: a restore's is its checkpoint's."""
@@ -1102,7 +998,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                 pause = delay * random.uniform(0.5, 1.5)
                 if not _is_aborted(err) or loop.time() + pause >= deadline:
                     return err
-                await _pause(pause)
+                await _runner.wait_for_retry(pause)
                 delay = min(delay * 2, _FORK_BACKOFF_MAX_S)
 
     def _release_in_background(self, env_id: str, atespace: Optional[str]):
@@ -1116,7 +1012,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
             ):
                 await self._delete_eventually_coro(client, [env_id], atespace)
 
-        return _submit(_release(), background=True)
+        return _client_runner().submit(_release(), background=True)
 
     def _delete_eventually(self, env_ids: List[str], atespace: str):
         """Delete copies that a failed fork call may still make.
@@ -1126,8 +1022,9 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
         ``RAY_SUBSTRATE_RPC_TIMEOUT_S`` (NotFound until then is expected).
         ``shutdown()`` (at exit) has them retry quickly, while it waits.
         """
-        return _submit(
-            self._delete_eventually_coro(self.client, env_ids, atespace),
+        client = self.client
+        return _client_runner().submit(
+            self._delete_eventually_coro(client, env_ids, atespace),
             background=True,
         )
 
@@ -1145,7 +1042,7 @@ class SubstrateSandboxBackend(BaseSandboxBackend):
                     pass
             if waited >= horizon:
                 return
-            await _pause(pause)
+            await _runner.wait_for_retry(pause)
             waited += pause
             pause = min(pause * 2, horizon)
 

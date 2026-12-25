@@ -919,7 +919,7 @@ If the sandbox can't reach any resolver, `network="host"` uses the node's own `/
 
 `SandboxRuntime` runs sandboxes through a backend, and gVisor is the default. To pick another backend, pass `SandboxRuntime(backend=...)` with a backend instance or a name, or set `RAY_SANDBOX_BACKEND` in the worker's environment. A name is `gvisor`, `sandboxd`, `substrate`, or the import path of a backend class, such as `my_pkg.backends:MyBackend`.
 
-A `SandboxRuntime` backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. `RAY_SANDBOX_BACKEND` applies to every `SandboxRuntime` that the process builds, including the ones inside `Sandbox` actors and the HTTP API's `SandboxHost`.
+A `SandboxRuntime` backend subclasses `ray.experimental.sandbox.backend.base.BaseSandboxBackend`. When you omit the backend, the runtime reads `RAY_SANDBOX_BACKEND` in the process that creates it. This includes Python `Sandbox` actors. For the REST API, select [sandboxd](#sandboxd-backend) explicitly with `backend=sandboxd` in the Serve application builder. Setting the environment variable alone on the worker causes the host to fail at startup. The gRPC facade doesn't support sandboxd.
 
 Some operations depend on the backend. `SandboxRuntime.commit()` works only on gVisor and raises `NotImplementedError` on a backend that can't export a root filesystem. `SandboxRuntime.delete_checkpoint()` deletes a checkpoint that you no longer need. On gVisor, it deletes the checkpoint's directory. `restore()` refuses a checkpoint that another backend took, with an error that names that backend.
 
@@ -1068,15 +1068,65 @@ finally:
     runtime.delete(sandbox_id)
 ```
 
-You can also set `RAY_SANDBOX_BACKEND=sandboxd` for Python runtimes.
-When you call `ray.experimental.sandbox.create()` with this setting on the
-driver, Ray reserves the `sandboxd_runsc` resource and passes the backend
-selection to the actor.
-With a direct runtime, the caller owns cleanup. Keep the runtime alive to
-retry a failed deletion. If creation raises an error with a `sandbox_id`
-attribute, pass that ID to the same runtime's `delete()`. If the process
-dies, reconcile its guests on the worker. For automatic recovery after
-actor death, use the managed configuration below.
+For Python actors, `ray.experimental.sandbox.create()` and `restore()` check
+`RAY_SANDBOX_BACKEND` in the actor's `runtime_env` first, then in the inherited
+runtime environment (including `ray.init(runtime_env=...)`), then in the
+caller's environment. When sandboxd is selected, Ray reserves
+`sandboxd_runsc` and passes the selection to the actor.
+If you omit `workdir`, commands use the mounted image's `WORKDIR`, or `/` if
+the image doesn't specify one.
+
+With a direct runtime, the caller owns cleanup. If Ray loses the response
+to a start request, it looks up the guest by ID. If it can't confirm
+cleanup after a failed start, it retries deletion in the background for
+as long as the process lives, up to six retries. You can also pass the
+error's `sandbox_id` to the same runtime's `delete()`. If the process dies,
+reconcile its guests on the worker.
+
+#### Checkpoint and restore with sandboxd
+
+Use a runsc build that supports checkpoint and restore. Pin the OCI image
+by digest so that restore uses the same image. The Ray worker and sandboxd
+must see the checkpoint directory at the same absolute path. By default,
+Ray saves checkpoints under `/tmp/ray/sandbox/checkpoints` on the worker.
+For `remote=True`, pass an absolute path on storage that all participating
+workers and daemons share. Use compatible runsc builds on those workers.
+If the daemon uses `checkpoint_mode="reflink"`, place the checkpoint on
+the same mount as the runsc filestore and check that it supports reflinks.
+
+The following example uses the same runtime as the previous example.
+
+```python
+source = runtime.create("docker.io/library/python:3.12-slim", cpu=1, memory="256Mi")
+try:
+    runtime.write_file(source, "/tmp/message", "hello")
+    checkpoint = runtime.checkpoint(source, leave_running=False, timeout_seconds=120)
+finally:
+    runtime.delete(source)
+
+try:
+    restored = runtime.restore(checkpoint, timeout_seconds=120)
+    try:
+        assert runtime.read_file(restored, "/tmp/message") == b"hello"
+    finally:
+        runtime.delete(restored)
+finally:
+    runtime.delete_checkpoint(checkpoint)
+```
+
+The default `leave_running=True` keeps the source running. With
+`leave_running=False`, Ray releases the source after saving the checkpoint.
+If source cleanup fails, the exception's `checkpoint_path` points to the
+saved checkpoint. Retry `delete()` for the source. If a checkpoint request
+times out, check the source and the temporary directory named in the error
+before removing any files. The daemon might still be writing to it.
+Each restore starts a new guest. To compress the checkpoint, pass
+`compression="flate-best-speed"` instead of the default `"none"`.
+If you enable `plugin.runtime.runsc.background_restore`, keep the checkpoint
+unchanged until all restored guests finish using it. The backend doesn't
+support `pause()` or `resume()`.
+
+#### Manage sandboxd guests through REST
 
 Select sandboxd for `SandboxHost` actors by passing `backend=sandboxd` to
 the Serve application builder. Set `RAY_SANDBOX_API_TOKEN` in the builder's
@@ -1109,17 +1159,23 @@ Provide link-layer isolation on nodes that need it with the iptables backend.
 The node controls Linux capabilities and runtime credentials. The backend
 rejects DNS, capability, rootless and disk-limit overrides.
 
-For managed sandboxes, Ray records the owning actor and node IDs in GCS before starting the guest.
-If the start response is lost, Ray looks up the same sandbox ID. When the
-actor dies, a Serve replica schedules cleanup on the original worker and
-checks the ownership label before deleting the guest. Retry deletion while
-the sandbox reports `terminating`. If the worker is unreachable or the start
+The daemon instance ID includes the Ray namespace, so the same client token
+in different namespaces creates independent guests. A host that never
+receives a boot request releases its reservation after 60 seconds or its
+TTL, whichever comes first. Before starting a guest, Ray records the owning
+actor, daemon instance and node IDs in GCS. If a lookup by name fails,
+Ray checks the owner's terminal state in GCS before treating it as dead.
+An inconclusive lookup leaves the guest running until a later check, an
+explicit deletion, or TTL expiry. A Serve replica schedules cleanup on the
+original worker and checks the ownership label before deleting the guest.
+Retry deletion while the sandbox reports `terminating`.
+If the worker is unreachable or the start
 outcome remains unknown, Ray retains the record for reconciliation. Preserve
 GCS state across restarts. A deleted client token stays retired for the
 lifetime of that state.
 
 Run the acceptance test from this checkout on a quiet cluster with one eligible
-worker. It checks guest command output, file contents, deletion from sandboxd,
+worker. It checks guest command output, file contents, checkpoint and restore, deletion from sandboxd,
 release of Ray resources, and recovery after the actor dies during startup.
 Set `SANDBOXD_TEST_URL` if the Serve origin differs from `http://127.0.0.1:8000`.
 

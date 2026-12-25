@@ -141,6 +141,10 @@ def create_app(
 ) -> FastAPI:
     """Build the FastAPI app.
 
+    Select sandboxd explicitly with ``SandboxAPISettings(backend="sandboxd")``
+    so the REST service manages placement and cleanup. A worker environment
+    variable alone cannot configure those responsibilities.
+
     Args:
         settings: Server settings; defaults are production-safe.
         handle_resolver: Test seam; anything with the
@@ -345,41 +349,44 @@ def _create_app(
             else settings.max_ttl_seconds
         )
 
-        if request.client_token is not None:
-            sandbox_id = _sandbox_name_for_token(request.client_token)
-            if lifecycle and await asyncio.to_thread(
-                lifecycle.lease(sandbox_id).stopped
-            ):
-                raise _ApiError(409, "conflict", "Sandbox ID has been retired")
-            existing = await _get(sandbox_id)
-            if existing is not None:
-                try:
-                    info = await _describe_or_pending(sandbox_id, existing)
-                except _ApiError as exc:
-                    if exc.code != "sandbox_not_found":
-                        raise
-                    # The previous actor died (node loss, OOM). Clear it and
-                    # fall through to create a fresh sandbox under the same
-                    # name, keeping the token idempotent across failures.
-                    await _kill(sandbox_id, existing)
-                else:
-                    # boot() is idempotent. Sending it again covers a first
-                    # create whose boot call never reached the actor (its
-                    # replica died), which would leave the sandbox pending
-                    # with no TTL to reclaim it.
-                    existing.boot.remote()
-                    return JSONResponse(status_code=200, content=info)
-        else:
+        if request.client_token is None:
             sandbox_id = _new_random_sandbox_id()
+            existing = None
+        else:
+            sandbox_id = _sandbox_name_for_token(request.client_token)
+            existing = await _get(sandbox_id)
 
         if lifecycle:
             lease = lifecycle.lease(sandbox_id)
-            if await asyncio.to_thread(lease.binding) or await asyncio.to_thread(
-                lease.stopped
+            binding = await asyncio.to_thread(lease.binding)
+            if binding and existing is None and request.client_token is not None:
+                # Another create can claim placement just after our lookup.
+                existing = await _get(sandbox_id)
+            if await asyncio.to_thread(lease.stopped):
+                raise _ApiError(409, "conflict", "Sandbox ID has been retired")
+            if binding and (
+                existing is None or existing._actor_id.hex() != binding["owner"]
             ):
                 raise _ApiError(
-                    409, "conflict", "Sandbox ID already claimed; retry DELETE"
+                    409,
+                    "conflict",
+                    "Sandbox ID has an unavailable owner; retry shortly",
                 )
+
+        if existing is not None:
+            try:
+                info = await _describe_or_pending(sandbox_id, existing)
+            except _ApiError as exc:
+                if exc.code != "sandbox_not_found":
+                    raise
+                # A dead host with no claim can be replaced under the same name.
+                await _kill(sandbox_id, existing)
+            else:
+                # boot() is idempotent and covers a lost first boot request.
+                existing.boot.remote()
+                return JSONResponse(status_code=200, content=info)
+
+        if lifecycle:
             if (
                 request.network != "none"
                 or request.dns is not None
@@ -716,8 +723,10 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     or from an Anyscale service config via ``import_path``. Set the API token
     (``token_env_var``, default ``RAY_SANDBOX_API_TOKEN``) where the
     application is built: building fails without it unless
-    ``allow_unauthenticated`` is set. With ``backend=sandboxd``, the builder
-    always requires the token.
+    ``allow_unauthenticated`` is set. To use sandboxd, pass ``backend=sandboxd``
+    to this REST builder and set the token. The builder uses that selection
+    to configure worker placement and original-node cleanup. Selecting
+    sandboxd only through ``RAY_SANDBOX_BACKEND`` on workers fails at boot.
 
     Args:
         args: Builder arguments, each a :class:`SandboxAPISettings` field.

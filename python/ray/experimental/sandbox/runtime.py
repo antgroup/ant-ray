@@ -44,7 +44,7 @@ def _checkpoint_format(checkpoint_path: str) -> Optional[str]:
 
 @PublicAPI(stability="alpha")
 class SandboxRuntime:
-    """Low-level interface for managing local sandbox runtime environments."""
+    """Low-level interface for managing sandboxes through a selected backend."""
 
     def __init__(self, backend: Union[str, BaseSandboxBackend, None] = None):
         """Create a runtime on a sandbox backend.
@@ -53,7 +53,9 @@ class SandboxRuntime:
             backend: A backend instance, or the name of one (see
                 ``ray.experimental.sandbox.backend.registry``). None reads
                 the ``RAY_SANDBOX_BACKEND`` environment variable and
-                defaults to gVisor.
+                defaults to gVisor. A direct ``sandboxd`` runtime connects to
+                the local daemon. For managed sandboxd guests, select
+                ``backend=sandboxd`` in the REST application builder.
         """
         if backend is None or isinstance(backend, str):
             self._backend = resolve_backend_factory(backend)()
@@ -73,14 +75,15 @@ class SandboxRuntime:
         return self._backend
 
     def pull_image(self, image: str, timeout_seconds: float = 120.0) -> str:
-        """Download and extract container image into local cache.
+        """Prepare an image using the selected backend's image manager.
 
         Args:
             image: Container image name or tar path.
             timeout_seconds: Request timeout.
 
         Returns:
-            Extracted image directory path.
+            Local image directory for gVisor, or the image reference for a
+            backend that prepares its own root filesystem.
         """
         return self._image_manager.pull_image(image, timeout_seconds=timeout_seconds)
 
@@ -144,6 +147,11 @@ class SandboxRuntime:
         Sandboxes that share an image don't see each other's writes, the
         cached image is never modified, and the overlay is discarded with
         the sandbox.
+
+        With sandboxd, pass a positive CPU limit and memory in whole MiB.
+        If startup fails and cleanup is unconfirmed, the runtime retries
+        cleanup in the background. Pass the exception's ``sandbox_id`` to
+        :meth:`delete` on this runtime to retry explicitly.
 
         Args:
             image: Container image for the sandbox environment.
@@ -473,6 +481,12 @@ class SandboxRuntime:
     ) -> str:
         """Create a checkpoint of the running sandbox.
 
+        With sandboxd, the worker and the daemon must see the directory at
+        the same path. Setting ``leave_running=False`` releases the source
+        guest after publishing the checkpoint. If releasing the source
+        fails, the raised ``SandboxError`` has a ``checkpoint_path`` attribute
+        with the saved checkpoint.
+
         Args:
             instance_id: Unique identifier of the sandbox instance.
             checkpoint_path: Path where the checkpoint directory will be saved.
@@ -482,7 +496,8 @@ class SandboxRuntime:
             remote: If True, mark checkpoint as remote/shared across VM nodes.
                 Requires an absolute ``checkpoint_path`` on storage that every
                 node mounts at the same path.
-            **kwargs: Backend-specific arguments.
+            **kwargs: Backend-specific arguments. For sandboxd, ``compression``
+                accepts ``"none"`` (default) or ``"flate-best-speed"``.
 
         Returns:
             Absolute path to the checkpoint directory.
@@ -520,6 +535,10 @@ class SandboxRuntime:
         mounts, Linux capabilities, and process environment of the checkpointed
         sandbox. Cgroup resource allocations (cpu, memory) and lifecycle limits
         (ttl_seconds, timeout_seconds) can optionally be overridden.
+
+        Sandboxd starts a new guest from the saved state. Use the same OCI
+        image and a compatible runsc build. With background page loading,
+        keep the checkpoint intact while the guest uses it.
 
         Args:
             checkpoint_path: Path to the checkpoint directory.
@@ -571,8 +590,8 @@ class SandboxRuntime:
     def delete_checkpoint(self, checkpoint_path: str) -> None:
         """Delete a checkpoint that's no longer needed.
 
-        On gVisor that removes the checkpoint directory. A backend whose
-        checkpoints hold resources elsewhere releases them.
+        On gVisor and sandboxd this removes the checkpoint directory.
+        A backend whose checkpoints hold resources elsewhere releases them.
 
         Args:
             checkpoint_path: The checkpoint, as ``checkpoint()`` returned it.

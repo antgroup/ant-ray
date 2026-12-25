@@ -336,8 +336,21 @@ class ExecInfo(BaseModel):
 
 @PublicAPI(stability="alpha")
 class SandboxAPISettings(BaseModel):
-    """Server-side settings, passed as Serve application builder args."""
+    """Server-side settings, passed as Serve application builder args.
 
+    Pass ``backend="sandboxd"`` to the REST builder to manage sandboxd
+    hosts. It requires an API token and defaults to the Ray namespace
+    ``ray_sandboxd_api``. The gRPC builder doesn't support sandboxd.
+    """
+
+    backend: Literal["runtime", "sandboxd"] = Field(
+        default="runtime",
+        description=(
+            "The default uses the worker's configured SandboxRuntime backend. "
+            "Select sandboxd explicitly in the REST builder to enable worker "
+            "placement and managed cleanup. The gRPC facade rejects sandboxd."
+        ),
+    )
     namespace: str = Field(
         default="ray_sandbox_api",
         description="Ray namespace holding the detached per-sandbox actors.",
@@ -434,6 +447,12 @@ class SandboxAPISettings(BaseModel):
     default_capabilities: List[str] = Field(
         default_factory=lambda: list(DOCKER_DEFAULT_CAPABILITIES)
     )
+
+    @model_validator(mode="after")
+    def _backend_namespace(self):
+        if self.backend == "sandboxd" and "namespace" not in self.model_fields_set:
+            self.namespace = "ray_sandboxd_api"
+        return self
 
     @field_validator("allowed_network_modes")
     @classmethod

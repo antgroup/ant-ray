@@ -13,15 +13,16 @@ address, so a platform edge's own token doesn't cover callers inside the
 cluster's network. Clients may request only the network modes in
 ``allowed_network_modes`` and ``rootless=False`` only with ``allow_rootful``.
 
-The service holds no state: every sandbox lives in a named detached
-``SandboxHost`` actor and every replica resolves them by name, so replicas
-can scale or restart freely.
+Every sandbox lives in a named detached ``SandboxHost`` actor. Replicas
+resolve actors by name and share sandboxd placement and cleanup state in GCS.
 """
 
 import asyncio
 import hmac
 import logging
 import os
+import re
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Dict, List, Optional
 
@@ -39,6 +40,7 @@ from ray.experimental.sandbox.http.resolver import (
     _sandbox_name_for_token,
 )
 from ray.experimental.sandbox.http.schemas import (
+    DOCKER_DEFAULT_CAPABILITIES,
     CreateSandboxRequest,
     ExecInfo,
     ExecStarted,
@@ -48,11 +50,13 @@ from ray.experimental.sandbox.http.schemas import (
     StartExecRequest,
     _require_token_env,
 )
+from ray.experimental.sandbox.placement import sandboxd_worker_resources
 from ray.util.annotations import PublicAPI
 
 logger = logging.getLogger(__name__)
 
 _MAX_WAIT_SECONDS = 30.0
+_SANDBOXD_ID = re.compile(r"sb-[0-9a-f]{22}")
 
 _WAIT_QUERY = Query(
     default=0.0,
@@ -137,6 +141,10 @@ def create_app(
 ) -> FastAPI:
     """Build the FastAPI app.
 
+    Select sandboxd explicitly with ``SandboxAPISettings(backend="sandboxd")``
+    so the REST service manages placement and cleanup. A worker environment
+    variable alone cannot configure those responsibilities.
+
     Args:
         settings: Server settings; defaults are production-safe.
         handle_resolver: Test seam; anything with the
@@ -145,10 +153,42 @@ def create_app(
 
     Returns:
         The configured FastAPI application.
+
+    Raises:
+        ValueError: If sandboxd is selected without its service token or
+            with a capability policy that the daemon cannot enforce.
     """
     settings = settings or SandboxAPISettings()
+    return _create_app(
+        settings, handle_resolver, os.environ.get(settings.token_env_var) or None
+    )
+
+
+def _create_app(
+    settings: SandboxAPISettings, handle_resolver: Optional[Any], token: Optional[str]
+) -> FastAPI:
     resolver = handle_resolver or RayActorHandleResolver(settings)
-    token = os.environ.get(settings.token_env_var) or None
+
+    lifecycle = None
+    if settings.backend == "sandboxd":
+        from ray.experimental.sandbox.backend.sandboxd_lifecycle import Lifecycle
+
+        if not token:
+            raise ValueError("sandboxd requires a service bearer token")
+        if settings.default_capabilities != list(DOCKER_DEFAULT_CAPABILITIES):
+            raise ValueError("sandboxd uses node-managed capabilities")
+        lifecycle = Lifecycle(settings.namespace, resolver)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(lifecycle.sweep()) if lifecycle else None
+        try:
+            yield
+        finally:
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     async def _bounded_call(
         sandbox_id: str, awaitable: Awaitable[Any], extra_wait: float = 0.0
@@ -171,18 +211,38 @@ def create_app(
             if exc.code == "sandbox_not_found":
                 # The actor is gone; a cached handle must not outlive it.
                 resolver.forget(sandbox_id)
+                if lifecycle and await asyncio.to_thread(
+                    lifecycle.lease(sandbox_id).binding
+                ):
+                    raise _ApiError(
+                        503, "sandbox_unavailable", "Original-node cleanup pending"
+                    ) from exc
             raise
 
     # Resolver calls can wait on a GCS round trip (an actor create, a cache
     # miss), so they run in worker threads and never stall the event loop
     # that serves every other request.
     async def _get(sandbox_id: str) -> Optional[Any]:
+        if lifecycle and not _SANDBOXD_ID.fullmatch(sandbox_id):
+            return None
         return await asyncio.to_thread(resolver.get, sandbox_id)
 
-    async def _lookup(sandbox_id: str) -> Any:
+    async def _lookup(sandbox_id: str, *, describe: bool = False) -> Any:
         handle = await _get(sandbox_id)
         if handle is None:
+            if lifecycle and await asyncio.to_thread(
+                lifecycle.lease(sandbox_id).binding
+            ):
+                raise _ApiError(
+                    503, "sandbox_unavailable", "Original-node cleanup pending"
+                )
             raise _sandbox_not_found(sandbox_id)
+        if (
+            lifecycle
+            and not describe
+            and await asyncio.to_thread(lifecycle.lease(sandbox_id).stopped)
+        ):
+            raise _ApiError(503, "sandbox_unavailable", "Original-node cleanup pending")
         return handle
 
     async def _kill(sandbox_id: str, handle: Any) -> None:
@@ -209,11 +269,16 @@ def create_app(
         sandbox_id: str, handle: Any, wait_seconds: float = 0.0
     ) -> Dict[str, Any]:
         try:
-            return await _bounded_call(
+            info = await _bounded_call(
                 sandbox_id,
                 handle.describe.remote(wait_seconds=wait_seconds),
                 extra_wait=wait_seconds,
             )
+            if info.get("error_code") == "sandbox_unavailable":
+                raise _ApiError(
+                    503, "sandbox_unavailable", "Original Worker is unavailable"
+                )
+            return info
         except _SchedulingTimeout:
             return _pending_info(sandbox_id)
 
@@ -284,28 +349,67 @@ def create_app(
             else settings.max_ttl_seconds
         )
 
-        if request.client_token is not None:
+        if request.client_token is None:
+            sandbox_id = _new_random_sandbox_id()
+            existing = None
+        else:
             sandbox_id = _sandbox_name_for_token(request.client_token)
             existing = await _get(sandbox_id)
-            if existing is not None:
-                try:
-                    info = await _describe_or_pending(sandbox_id, existing)
-                except _ApiError as exc:
-                    if exc.code != "sandbox_not_found":
-                        raise
-                    # The previous actor died (node loss, OOM). Clear it and
-                    # fall through to create a fresh sandbox under the same
-                    # name, keeping the token idempotent across failures.
-                    await _kill(sandbox_id, existing)
-                else:
-                    # boot() is idempotent. Sending it again covers a first
-                    # create whose boot call never reached the actor (its
-                    # replica died), which would leave the sandbox pending
-                    # with no TTL to reclaim it.
-                    existing.boot.remote()
-                    return JSONResponse(status_code=200, content=info)
-        else:
-            sandbox_id = _new_random_sandbox_id()
+
+        if lifecycle:
+            lease = lifecycle.lease(sandbox_id)
+            binding = await asyncio.to_thread(lease.binding)
+            if binding and existing is None and request.client_token is not None:
+                # Another create can claim placement just after our lookup.
+                existing = await _get(sandbox_id)
+            if await asyncio.to_thread(lease.stopped):
+                raise _ApiError(409, "conflict", "Sandbox ID has been retired")
+            if binding and (
+                existing is None or existing._actor_id.hex() != binding["owner"]
+            ):
+                raise _ApiError(
+                    409,
+                    "conflict",
+                    "Sandbox ID has an unavailable owner; retry shortly",
+                )
+
+        if existing is not None:
+            try:
+                info = await _describe_or_pending(sandbox_id, existing)
+            except _ApiError as exc:
+                if exc.code != "sandbox_not_found":
+                    raise
+                # A dead host with no claim can be replaced under the same name.
+                await _kill(sandbox_id, existing)
+            else:
+                # boot() is idempotent and covers a lost first boot request.
+                existing.boot.remote()
+                return JSONResponse(status_code=200, content=info)
+
+        if lifecycle:
+            if (
+                request.network != "none"
+                or request.dns is not None
+                or request.model_fields_set.intersection({"rootless", "capabilities"})
+                or not request.image.strip()
+            ):
+                raise _ApiError(
+                    400,
+                    "invalid_request",
+                    "sandboxd requires a writable OCI image, network=none and node-managed runtime settings",
+                )
+            if request.resources and request.resources.disk_limit_mb is not None:
+                raise _ApiError(
+                    400, "invalid_request", "sandboxd does not support disk_limit_mb"
+                )
+            if (
+                not request.resources
+                or not request.resources.cpu_limit
+                or not request.resources.memory_limit_mb
+            ):
+                raise _ApiError(
+                    400, "invalid_request", "sandboxd requires CPU and memory limits"
+                )
 
         resources = request.resources
         cpu_request = resources.cpu_request if resources else None
@@ -330,6 +434,11 @@ def create_app(
             actor_options["memory"] = memory_request_mb * 1024 * 1024
         if resources is not None and resources.custom:
             actor_options["resources"] = dict(resources.custom)
+
+        if lifecycle:
+            actor_options["resources"] = sandboxd_worker_resources(
+                actor_options.get("resources")
+            )
 
         capabilities = (
             request.capabilities
@@ -360,6 +469,12 @@ def create_app(
             "max_exec_history_bytes": settings.max_exec_history_bytes,
             "max_file_bytes": settings.max_file_bytes,
         }
+        if lifecycle:
+            host_settings.update(
+                backend="sandboxd",
+                namespace=settings.namespace,
+                max_exec_timeout_seconds=settings.max_exec_timeout_seconds,
+            )
         handle = await asyncio.to_thread(
             resolver.create,
             sandbox_id,
@@ -371,6 +486,10 @@ def create_app(
             },
             get_if_exists=request.client_token is not None,
         )
+        if lifecycle and await asyncio.to_thread(lease.stopped):
+            # DELETE can fence the ID while the named actor is being created.
+            await lifecycle.delete(sandbox_id, handle)
+            raise _ApiError(409, "conflict", "Sandbox ID has been retired")
         # Fire-and-forget: boot progress and failures are reported through
         # describe(), never through this call's result. The response is
         # synthesized from the request rather than fetched from the actor so
@@ -433,11 +552,21 @@ def create_app(
     async def get_sandbox(
         sandbox_id: str, wait_seconds: float = _WAIT_QUERY
     ) -> Dict[str, Any]:
-        handle = await _lookup(sandbox_id)
+        handle = await _lookup(sandbox_id, describe=True)
         return await _describe_or_pending(sandbox_id, handle, wait_seconds)
 
     @v1.delete("/sandboxes/{sandbox_id}")
     async def delete_sandbox(sandbox_id: str) -> Dict[str, str]:
+        if lifecycle:
+            if not _SANDBOXD_ID.fullmatch(sandbox_id):
+                return {"sandbox_id": sandbox_id, "status": "terminated"}
+            # Even without a visible actor or placement, a concurrent create
+            # may be registering this name. Fence it before acknowledging.
+            clean = await lifecycle.delete(sandbox_id)
+            return {
+                "sandbox_id": sandbox_id,
+                "status": "terminated" if clean else "terminating",
+            }
         handle = await _get(sandbox_id)
         if handle is not None:
             try:
@@ -556,7 +685,11 @@ def create_app(
             content=result["content"], media_type="application/octet-stream"
         )
 
-    app = FastAPI(title="Ray Sandbox API", version="1.0.0")
+    app = FastAPI(
+        title="Ray Sandbox API",
+        version="1.0.0",
+        lifespan=lifespan if lifecycle else None,
+    )
     app.include_router(public)
     app.include_router(v1)
 
@@ -590,7 +723,10 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
     or from an Anyscale service config via ``import_path``. Set the API token
     (``token_env_var``, default ``RAY_SANDBOX_API_TOKEN``) where the
     application is built: building fails without it unless
-    ``allow_unauthenticated`` is set.
+    ``allow_unauthenticated`` is set. To use sandboxd, pass ``backend=sandboxd``
+    to this REST builder and set the token. The builder uses that selection
+    to configure worker placement and original-node cleanup. Selecting
+    sandboxd only through ``RAY_SANDBOX_BACKEND`` on workers fails at boot.
 
     Args:
         args: Builder arguments, each a :class:`SandboxAPISettings` field.
@@ -599,24 +735,29 @@ def build_app(args: Optional[Dict[str, Any]] = None) -> Any:
         The API's ingress deployment, bound and ready to run.
 
     Raises:
-        ValueError: If the token is unset and ``allow_unauthenticated`` is
-            not.
+        ValueError: If the token is unset and the selected backend or
+            authentication settings require it.
     """
     settings = SandboxAPISettings(**(args or {}))
     # The app captures the token here, where it's built, and carries it to
     # its replicas.
-    if not settings.allow_unauthenticated:
+    if settings.backend == "sandboxd" or not settings.allow_unauthenticated:
         _require_token_env(settings)
 
     from ray import serve
 
-    fastapi_app = create_app(settings)
+    token = os.environ.get(settings.token_env_var) or None
+
+    def build_replica_app():
+        # Preserve the builder's auth configuration. Each replica owns its
+        # resolver lock, handle cache and any pending cleanup references.
+        return _create_app(settings, None, token)
 
     # The API is long-poll based (requests deliberately hold a slot for up
     # to ~30s), so the replica must admit far more concurrent requests than
     # Serve's default allows.
     @serve.deployment(name="RaySandboxAPI", max_ongoing_requests=1000)
-    @serve.ingress(fastapi_app)
+    @serve.ingress(build_replica_app)
     class SandboxAPIIngress:
         pass
 

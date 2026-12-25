@@ -172,7 +172,7 @@ def test_handle_round_trip():
 def test_env_var_selects_substrate_without_an_image_manager(fake):
     rt = SandboxRuntime()
     assert isinstance(rt.backend, sb.SubstrateSandboxBackend)
-    assert isinstance(rt.image_manager, sb._NoopImageManager)
+    assert isinstance(rt.image_manager, sb.PassthroughImageManager)
     assert rt.image_manager.pull_image(IMAGE) == IMAGE
 
 
@@ -650,13 +650,38 @@ def test_os_fork_before_use_works_in_the_child(fake):
 def test_shutdown_closes_the_loop_and_fails_stale_clients(fake):
     rt = SandboxRuntime()
     sid = rt.create(image=IMAGE)
-    loop, client = sb._loop, rt.backend.client
+    loop, client = sb._runner.loop, rt.backend.client
     sb.shutdown()
     assert client.closed and loop.is_closed()
     assert [t.name for t in threading.enumerate()].count("ray-substrate-backend") == 0
     with pytest.raises(SandboxError, match="shut down"):
         rt.backend._run(client.server_info())  # not on a new loop
     assert SandboxRuntime().exec(sid, "true").exit_code == 0  # a new client works
+
+
+def test_shutdown_does_not_interrupt_sandboxd(fake):
+    import asyncio
+
+    from ray.experimental.sandbox.backend.sandboxd_guest import (
+        run_guest,
+        submit_guest_cleanup,
+    )
+
+    async def current_loop():
+        return asyncio.get_running_loop()
+
+    rt = SandboxRuntime()
+    rt.create(image=IMAGE)
+    guest_loop = run_guest(current_loop())
+    assert guest_loop is not sb._runner.loop
+    release = asyncio.Event()
+    cleanup = submit_guest_cleanup(release.wait())
+    try:
+        sb.shutdown()
+        assert run_guest(current_loop()) is guest_loop
+    finally:
+        guest_loop.call_soon_threadsafe(release.set)
+    assert cleanup.result(timeout=5)
 
 
 def test_rpc_timeout_bounds_control_calls_not_exec(fake, monkeypatch):
@@ -924,7 +949,7 @@ def test_client_lookup_on_the_loop_thread_raises(fake):
         return sb._shared_client(settings)
 
     with pytest.raises(SandboxError, match="event loop thread"):
-        sb._submit(lookup()).result(10)
+        sb._runner.submit(lookup()).result(10)
 
 
 @pytest.mark.parametrize("handle", [False, True])

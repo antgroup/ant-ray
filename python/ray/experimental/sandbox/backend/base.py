@@ -78,6 +78,18 @@ class ExecResult:
 ExecutionResult = ExecResult
 
 
+class PassthroughImageManager:
+    """Pass the OCI reference to a backend that prepares its own images."""
+
+    images_dir = ""
+
+    def pull_image(self, image: str, timeout_seconds: float = 120.0, **kwargs) -> str:
+        return image
+
+    def release_image(self, *args, **kwargs) -> None:
+        pass
+
+
 class BaseSandboxBackend(ABC):
     """Abstract Base Class defining the contract for Sandbox Backends."""
 

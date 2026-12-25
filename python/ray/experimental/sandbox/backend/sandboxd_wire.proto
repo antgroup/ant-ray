@@ -1,0 +1,53 @@
+// Wire subset of inclusionAI/sandboxd api/runtime/v1/sandbox-api.proto
+// at 15afeba43d462055574263450dd53af65f73abe8 (Apache-2.0).
+// Isolate local descriptors from clients importing the complete runtime.v1 API.
+syntax = "proto3";
+package ray_sandboxd;
+
+message Rootfs {
+  bool readonly = 1;
+  int32 type = 2;  // IMAGE = 1
+  string image_url = 3;
+}
+message DefaultPolicy { int32 default_action = 1; } // DENY = 2
+message NetworkPolicy {
+  DefaultPolicy traffic = 1;
+  DefaultPolicy dns = 2;
+}
+message CheckpointInfo {
+  string checkpoint_dir = 1;
+}
+message CheckpointRequest {
+  string id = 1;
+  string checkpoint_dir = 2;
+  uint32 timeout_seconds = 3;
+  bool compress = 4;
+  bool leave_running = 5;
+}
+message StartRequest {
+  string sandbox_id = 1;
+  string runtime = 3;
+  Rootfs rootfs = 4;
+  repeated string command = 5;
+  string cwd = 6;
+  map<string, string> envs = 7;
+  map<string, double> resources = 9;
+  map<string, string> labels = 16;
+  NetworkPolicy network_policy = 20;
+  CheckpointInfo checkpoint_info = 21;
+  string inject_entrypoint = 22;
+}
+message StartResponse {
+  int32 code = 1;
+  string message = 2;
+  string id = 3;
+}
+message Id { string id = 1; }
+message Empty {}
+message Status {
+  string id = 1;
+  string runtime = 3;
+  int32 state = 4;
+  map<string, string> labels = 9;
+}
+message ListResponse { repeated Status sandboxes = 1; }

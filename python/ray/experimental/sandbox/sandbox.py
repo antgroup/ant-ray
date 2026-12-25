@@ -300,6 +300,10 @@ class Sandbox:
     ) -> str:
         """Create a checkpoint of the running sandbox.
 
+        With sandboxd, the daemon and the actor must see the same path.
+        Setting ``leave_running=False`` releases the source guest after the
+        checkpoint is saved.
+
         Args:
             checkpoint_path: Path where the checkpoint directory will be saved.
             leave_running: If True, keep the sandbox running after checkpointing.
@@ -308,6 +312,8 @@ class Sandbox:
                 Requires an absolute ``checkpoint_path`` on storage that every
                 node mounts at the same path.
             **kwargs: Additional parameters passed to runtime checkpoint.
+                Sandboxd accepts ``compression="none"`` (default) or
+                ``compression="flate-best-speed"``.
 
         Returns:
             Absolute path to the checkpoint directory.

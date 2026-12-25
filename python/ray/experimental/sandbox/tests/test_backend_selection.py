@@ -65,6 +65,16 @@ def test_default_is_gvisor(monkeypatch):
     assert rt.backend.image_manager is rt.image_manager
 
 
+def test_sandboxd_builtin_selection(monkeypatch):
+    from ray.experimental.sandbox.backend.sandboxd import SandboxdSandboxBackend
+
+    monkeypatch.setenv(registry.RAY_SANDBOX_BACKEND_ENV, "sandboxd")
+    rt = SandboxRuntime()
+    assert isinstance(rt.backend, SandboxdSandboxBackend)
+    assert isinstance(rt.backend, BaseSandboxBackend)
+    assert rt.pull_image("registry.example/python:3") == "registry.example/python:3"
+
+
 def test_backend_instance_argument():
     backend = FakeBackend()
     rt = SandboxRuntime(backend=backend)

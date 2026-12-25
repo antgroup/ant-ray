@@ -2,7 +2,7 @@
 
 gVisor is the default. The ``backend`` argument of ``SandboxRuntime`` or the
 ``RAY_SANDBOX_BACKEND`` environment variable selects another: ``gvisor``,
-``substrate`` (Agent Substrate, see ``backend/substrate.py``), or an import
+``sandboxd`` (node-local runsc), ``substrate`` (Agent Substrate, see ``backend/substrate.py``), or an import
 path ``package.module:ClassName`` of a ``BaseSandboxBackend`` subclass. The
 backend is built with no arguments.
 """
@@ -16,8 +16,17 @@ DEFAULT_BACKEND = "gvisor"
 # Imported only when selected: substrate needs the optional ate-env-rl SDK.
 BUILTIN_BACKENDS = {
     "gvisor": "ray.experimental.sandbox.backend.gvisor:GVisorSandboxBackend",
+    "sandboxd": "ray.experimental.sandbox.backend.sandboxd:SandboxdSandboxBackend",
     "substrate": "ray.experimental.sandbox.backend.substrate:SubstrateSandboxBackend",
 }
+
+
+def selects_sandboxd(name: Optional[str] = None) -> bool:
+    """Recognize the built-in before importing node-only dependencies."""
+    if name is None:
+        name = os.environ.get(RAY_SANDBOX_BACKEND_ENV, "")
+    name = name.strip()
+    return name.lower() == "sandboxd" or name == BUILTIN_BACKENDS["sandboxd"]
 
 
 def load_import_path(path: str) -> Any:
